@@ -1074,6 +1074,9 @@ QImage WallpaperProcessor::renderCore(const RenderSnapshot &rs,
     p.end();
 
     // ── Chromatic aberration (B1: locals renamed, no shadow of fgCx/fgCy) ──
+    // NOTE: byte-offset channel swap assumes little-endian ARGB32
+    // (B,G,R,A byte order) — consistent with the x86-64-only build
+    // (-march=native). Gate §15 keeps saturation endian-safe via qRed/qGreen/qBlue.
     if (rs.caStrength > 0.001) {
         const double maxShift = rs.caStrength * std::min(W, H) * 0.05;
         const double centerX = W / 2.0, centerY = H / 2.0;
@@ -1508,7 +1511,15 @@ QString WallpaperProcessor::generatePreview(const QString &sourcePath)
 
         QImageWriter writer(tmpPath, "png");
         writer.setCompression(0);
-        if (!writer.write(preview)) { PROF_LOG(renderId, "%s", "QImageWriter::write FAILED"); return; }
+        if (!writer.write(preview)) {
+            PROF_LOG(renderId, "%s", "QImageWriter::write FAILED");
+            // Honest failure: an unwritable temp dir previously left the
+            // spinner running forever with no surfaced error.
+            QMetaObject::invokeMethod(this, [this]() {
+                Q_EMIT errorOccurred(i18n("Could not write preview — check disk space"));
+            }, Qt::QueuedConnection);
+            return;
+        }
 
         const QString url = QStringLiteral("file://") + tmpPath;
 
@@ -2415,6 +2426,136 @@ void WallpaperProcessor::resetBlurToDefault()
     Q_EMIT renderParamsChanged();
 }
 
+// ── blur preset thumbnails (live preset browser) ─────────────────────────
+// Renders the requested preset's look on the given source at thumbnail size.
+// Never touches member state: the snapshot starts from current state (cheap,
+// correct blur-mode context) and the preset-owned fields are overridden
+// exactly like setBlurPresetIndex does. Disk-cached per (source, preset,
+// size); the key deliberately excludes tweak params — the preset row owns
+// every field that defines the look, and a thumbnail communicates the
+// preset's identity, not the current tweak state.
+QString WallpaperProcessor::blurPresetThumbnail(const QString &sourcePath,
+                                                int presetIndex, int size)
+{
+    if (presetIndex < 0 || presetIndex >= blurPresetCount()
+        || sourcePath.isEmpty() || size <= 0)
+        return {};
+
+    const QString sourceHash = QString::fromLatin1(QCryptographicHash::hash(
+        sourcePath.toUtf8(), QCryptographicHash::Md5).toHex().left(16));
+    const QString tmpDir = QDir::tempPath() + QStringLiteral("/walltz");
+    QDir().mkpath(tmpDir);
+    const QString cachePath = tmpDir + QDir::separator() + QStringLiteral("tp_")
+        + sourceHash + QStringLiteral("_") + QString::number(presetIndex)
+        + QStringLiteral("_") + QString::number(size) + QStringLiteral(".png");
+    if (QFileInfo::exists(cachePath))
+        return QStringLiteral("file://") + cachePath;
+
+    QImage src(sourcePath);
+    if (src.isNull()) return {};
+
+    // Thumbnail canvas: current target aspect, capped at `size`.
+    const double aspect = (double)m_targetWidth / qMax(1, m_targetHeight);
+    int w, h;
+    if (aspect > 1.0) { w = size; h = qMax(1, (int)(size / aspect)); }
+    else              { h = size; w = qMax(1, (int)(size * aspect)); }
+
+    RenderSnapshot rs = captureSnapshot(src, w, h);
+    rs.sourceImage = src;
+
+    const auto &cfg = ::blurPresetConfig(presetIndex);
+    if (presetIndex == static_cast<int>(BlurPresetId::Auto)) {
+        // Auto is data-driven: run Smart Auto on the thumbnail's own stats.
+        const ImageStats stats = analyseImage(src);
+        const SmartAutoParams p = computeSmartAuto(stats);
+        rs.blurRadius       = qMax(0, (int)p.sigma);
+        rs.saturationFactor = p.satBoost;
+        rs.blurBrightness   = p.brightness;
+        rs.overlayOpacity   = p.overlayOpacity;
+        rs.overlayColor     = p.overlayColor;
+        rs.vignetteStrength = p.vignette;
+        rs.grainStrength    = p.grain;
+        rs.photoFrame = false;
+        rs.photoFrameWidth = 0;
+    } else if (cfg.isLocked()) {
+        // "default" — the immutable factory baseline.
+        rs.blurRadius       = WalltzDefaults::blurRadius;
+        rs.saturationFactor = WalltzDefaults::saturationFactor;
+        rs.colorGamma       = WalltzDefaults::colorGamma;
+        rs.colorWarmth      = WalltzDefaults::colorWarmth;
+        rs.colorBlackLift   = WalltzDefaults::colorBlackLift;
+        rs.overlayOpacity   = WalltzDefaults::overlayOpacity;
+        rs.overlayColor     = Qt::black;
+        rs.blurBrightness   = WalltzDefaults::blurBrightness;
+        rs.vignetteStrength = WalltzDefaults::vignetteStrength;
+        rs.grainStrength    = WalltzDefaults::grainStrength;
+        rs.photoFrame = false;
+        rs.photoFrameWidth = 0;
+        rs.textureKind = 0;
+        rs.textureColor = 0;
+        rs.textureOpacity = 0.0;
+        rs.textureBlendMode = WalltzDefaults::textureBlendMode;
+        rs.textureOverPhoto = false;
+        rs.photoGrade = false;
+    } else {
+        // Preset row overrides — mirrors setBlurPresetIndex field for field.
+        rs.blurRadius       = qMax(0, (int)cfg.sigma);
+        rs.saturationFactor = cfg.satBoost;
+        rs.colorGamma       = cfg.gamma;
+        rs.colorWarmth      = cfg.warmth;
+        rs.colorBlackLift   = cfg.blackLift;
+        rs.overlayOpacity   = cfg.overlayOpacity;
+        rs.overlayColor     = cfg.overlayColor;
+        rs.blurBrightness   = cfg.brightness;
+        rs.vignetteStrength = cfg.vignette;
+        rs.grainStrength    = cfg.grain;
+        rs.photoFrame      = cfg.frameEnabled;
+        rs.photoFrameWidth = cfg.frameEnabled ? cfg.frameWidthPct : 0;
+        rs.textureKind      = cfg.photoGrade ? cfg.textureKind : 0;
+        rs.textureColor     = cfg.photoGrade ? cfg.textureColor : 0;
+        rs.textureOverPhoto = cfg.photoGrade ? cfg.textureOverPhoto : false;
+        rs.textureOpacity   = cfg.photoGrade ? cfg.textureOpacity : 0.0;
+        rs.textureBlendMode = cfg.photoGrade ? qBound(0, cfg.textureBlendMode, 28)
+                                             : WalltzDefaults::textureBlendMode;
+        rs.photoGrade       = cfg.photoGrade;
+    }
+
+    // Scale blur radius to the thumbnail size (same rule as generatePreview).
+    rs.blurRadius = (int)(rs.blurRadius * ((double)qMax(w, h) / qMax(m_targetWidth, m_targetHeight)));
+
+    QImage thumb = renderCore(rs, nullptr, nullptr, nullptr);
+    if (thumb.isNull()) return {};
+    QImageWriter writer(cachePath, "png");
+    writer.setCompression(0);
+    if (!writer.write(thumb)) return {};
+    return QStringLiteral("file://") + cachePath;
+}
+
+// ── unprocessed original (before/after compare) ──────────────────────────
+// Plain downscaled source, no render pipeline. Disk-cached per (source,
+// maxDim). Feeds the press-and-hold compare in the preview pane.
+QString WallpaperProcessor::originalPreview(const QString &sourcePath, int maxDim)
+{
+    if (sourcePath.isEmpty() || maxDim <= 0) return {};
+
+    const QString sourceHash = QString::fromLatin1(QCryptographicHash::hash(
+        sourcePath.toUtf8(), QCryptographicHash::Md5).toHex().left(16));
+    const QString tmpDir = QDir::tempPath() + QStringLiteral("/walltz");
+    QDir().mkpath(tmpDir);
+    const QString cachePath = tmpDir + QDir::separator() + QStringLiteral("orig_")
+        + sourceHash + QStringLiteral("_") + QString::number(maxDim) + QStringLiteral(".png");
+    if (QFileInfo::exists(cachePath))
+        return QStringLiteral("file://") + cachePath;
+
+    QImage src(sourcePath);
+    if (src.isNull()) return {};
+    QImage scaled = src.scaled(maxDim, maxDim, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    QImageWriter writer(cachePath, "png");
+    writer.setCompression(0);
+    if (!writer.write(scaled)) return {};
+    return QStringLiteral("file://") + cachePath;
+}
+
 void WallpaperProcessor::computeSmartAutoAndApply()
 {
     if (!m_statsValid)
@@ -2680,15 +2821,67 @@ void WallpaperProcessor::deserializeParams(const QVariantMap &m)
     Q_EMIT renderParamsChanged();
 }
 
-void WallpaperProcessor::rememberState()
+// ── undo/redo (committed-parameter history, bounded) ─────────────────────
+// The QML layer calls commitUndo() when a rendered state lands (refresh
+// commit, drop anchor). undo()/redo() move between committed states; the
+// restore re-enters commitUndo via the aggregate signal, where the dedupe
+// keeps restored states from re-growing the stack. An undo swallows any
+// uncommitted in-flight tweaks — they were never rendered.
+void WallpaperProcessor::commitUndo()
 {
-    m_undoSnapshot = serializeParams();
+    const QVariantMap cur = serializeParams();
+    if (!m_undoStack.isEmpty() && m_undoStack.last() == cur)
+        return;
+    m_undoStack.append(cur);
+    while (m_undoStack.size() > 25)
+        m_undoStack.removeFirst();
+    m_redoStack.clear();
+    Q_EMIT undoStateChanged();
 }
 
-void WallpaperProcessor::restoreState()
+void WallpaperProcessor::undo()
 {
-    if (!m_undoSnapshot.isEmpty())
-    deserializeParams(m_undoSnapshot);
+    if (m_undoStack.size() < 2) return;
+    m_redoStack.append(m_undoStack.takeLast());
+    deserializeParams(m_undoStack.last());
+    Q_EMIT undoStateChanged();
+}
+
+void WallpaperProcessor::redo()
+{
+    if (m_redoStack.isEmpty()) return;
+    const QVariantMap s = m_redoStack.takeLast();
+    m_undoStack.append(s);
+    deserializeParams(s);
+    Q_EMIT undoStateChanged();
+}
+
+bool WallpaperProcessor::canUndo() const { return m_undoStack.size() >= 2; }
+bool WallpaperProcessor::canRedo() const { return !m_redoStack.isEmpty(); }
+
+// ── session persistence (restore last parameters on start) ───────────────
+// Explicit QML call sites only (GUI close / GUI start) — never the tests.
+void WallpaperProcessor::saveSessionState()
+{
+    QSettings s;
+    s.beginGroup(QStringLiteral("session"));
+    const QVariantMap m = serializeParams();
+    for (auto it = m.constBegin(); it != m.constEnd(); ++it)
+        s.setValue(it.key(), it.value());
+    s.endGroup();
+}
+
+void WallpaperProcessor::loadSessionState()
+{
+    QSettings s;
+    s.beginGroup(QStringLiteral("session"));
+    QVariantMap m;
+    const QStringList keys = s.allKeys();
+    for (const QString &k : keys)
+        m.insert(k, s.value(k));
+    s.endGroup();
+    if (!m.isEmpty())
+        deserializeParams(m);
 }
 
 QStringList WallpaperProcessor::paramPresetNames() const

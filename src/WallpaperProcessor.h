@@ -293,6 +293,8 @@ public:
 
     /// Generate a small processed preview — returns last-good file:// URL.
     Q_INVOKABLE QString generatePreview(const QString &sourcePath);
+    Q_INVOKABLE QString blurPresetThumbnail(const QString &sourcePath, int presetIndex, int size);
+    Q_INVOKABLE QString originalPreview(const QString &sourcePath, int maxDim);
 
     /// Gradient preset access
     Q_INVOKABLE int gradientPresetCount() const;
@@ -341,8 +343,18 @@ public:
     Q_INVOKABLE void saveParamPreset(const QString &name);
     Q_INVOKABLE void applyParamPreset(const QString &name);
     Q_INVOKABLE void deleteParamPreset(const QString &name);
-    Q_INVOKABLE void rememberState();     // F6: snapshot all params (undo anchor)
-    Q_INVOKABLE void restoreState();      // F6: restore to last rememberState()
+    // ── Undo/redo (committed-parameter history, bounded) ──
+    Q_PROPERTY(bool canUndo READ canUndo NOTIFY undoStateChanged)
+    Q_PROPERTY(bool canRedo READ canRedo NOTIFY undoStateChanged)
+    Q_INVOKABLE void commitUndo();        // push current params (render commit / drop anchor)
+    Q_INVOKABLE void undo();
+    Q_INVOKABLE void redo();
+    bool canUndo() const;
+    bool canRedo() const;
+
+    // ── Session persistence (GUI: restore last parameters on start) ──
+    Q_INVOKABLE void saveSessionState();
+    Q_INVOKABLE void loadSessionState();
 
     // ── Set-as-wallpaper (F1) ──
     enum WallpaperTarget { TargetDesktop = 0, TargetLockscreen = 1, TargetBoth = 2 };
@@ -374,6 +386,7 @@ Q_SIGNALS:
     void renderParamsChanged();
     void statusMessageChanged();
     void outputPathChanged();
+    void undoStateChanged();
     void busyChanged();
     void queueChanged();
     void queueProgressChanged();
@@ -415,7 +428,8 @@ private:
     QAtomicInt m_cancelRequested{0};
     QFutureWatcher<QPair<int, QString>> m_queueWatcher;
     RenderSnapshot m_queueSnapshot;      // params captured on main thread
-    QVariantMap m_undoSnapshot;          // F6: undo anchor (rememberState/restoreState)
+    QList<QVariantMap> m_undoStack;      // committed param states (bounded)
+    QList<QVariantMap> m_redoStack;
 
     int m_blurRadius = WalltzDefaults::blurRadius;
     double m_saturationFactor = WalltzDefaults::saturationFactor;
@@ -479,6 +493,9 @@ private:
     mutable QHash<int, QString> m_motifThumbnailCache;
     mutable QHash<int, QString> m_svgGeoThumbnailCache;
     QHash<QString, QImage> m_renderTileCache;   // Q14: rendered pattern tiles
+                                                // (single-threaded use: only
+                                                // processSingleImage passes it;
+                                                // queue/preview pass nullptr)
 
     // ── Texture state (procedural, preset-owned — no user assets) ──
     int     m_textureKind = 0;               // 0 none, 1 leak, 2 polaroid, 3 film border
@@ -526,9 +543,10 @@ private:
                                             QHash<QString, QImage> *tileCache = nullptr);
 
 public:
-    /// True separable Gaussian blur + float saturation/overlay/brightness.
-    /// Replaces the old O(n) box cascade (which caused gradient banding).
-    /// colorGamma/warmth/blackLift are the float color-grade stage (Phase 1):
+    /// Adaptive blur dispatch (S1): exact separable Gaussian for σ≤50,
+    /// corrected O(n) box cascade above (radii chosen so the passes match σ;
+    /// see the implementation for the padded-valid-region design).
+    /// Float saturation/overlay/brightness + color-grade stage (Phase 1):
     /// applied gamma -> warmth -> blackLift -> clamp inside the float buffer,
     /// before the single 8-bit dither. All three default neutral (no-op).
     static void stackBlur(QImage &image, double sigma,

@@ -148,4 +148,10 @@ if(BUILD_TESTING)
         )
     endif()
     add_test(NAME walltz_serialization_test COMMAND walltz_serialization_test)
+
+    # Headless environments (distrobox/CI) have no display server — every test
+    # constructs QGuiApplication and aborts without an offscreen platform.
+    set_tests_properties(walltz_render_test walltz_baseline_test
+        walltz_blur_regression walltz_serialization_test
+        PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Build Walltz as an AppImage
 # Usage: bash scripts/build-appimage.sh
-# Requires: docker or podman (runs build in walltz-dev container)
+# Requires: docker or podman (runs build in dev container)
 
 set -euo pipefail
 
@@ -17,7 +17,7 @@ echo "  Project: $PROJECT_DIR"
 
 # Step 1: Build the app inside the dev container
 mkdir -p "${BUILD_DIR}"
-distrobox enter walltz-dev -- bash -c "
+distrobox enter dev -- bash -c "
     cd '${PROJECT_DIR}/build-appimage' || exit 1
     cmake '${PROJECT_DIR}' \
         -DCMAKE_BUILD_TYPE=RelWithDebInfo \

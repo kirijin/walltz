@@ -86,7 +86,7 @@ cmake --build build -j$(nproc)
 
 ```bash
 # Enter the development container
-distrobox enter walltz-dev
+distrobox enter dev
 # Build inside the container
 cd /path/to/walltz && rm -rf build && mkdir build && cd build
 cmake .. && make -j$(nproc)

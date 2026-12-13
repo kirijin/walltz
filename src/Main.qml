@@ -5,6 +5,7 @@ import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as Controls
 import QtQuick.Effects
+import QtQuick.Dialogs
 import org.kde.kirigami as Kirigami
 import org.walltz.processor 1.0
 
@@ -13,61 +14,75 @@ Kirigami.ApplicationWindow {
 
     width: 720
     height: 720
-    minimumWidth: leftColumn.Layout.minimumWidth 
-                   + rightColumn.Layout.minimumWidth 
-                   + mainPage.leftPadding + mainPage.rightPadding
-                   + Kirigami.Units.smallSpacing * 2 + Kirigami.Units.largeSpacing
+    minimumWidth: 720
     minimumHeight: 600
 
     maximumWidth: minimumWidth
 
     Component.onCompleted: width = minimumWidth
+    Component.onDestruction: processor.saveSessionState()
 
     title: i18nc("@title:window", "Walltz")
 
-    pageStack.initialPage: Kirigami.Page {
+    pageStack.initialPage: Kirigami.ScrollablePage {
         id: mainPage
 
         title: i18n("Walltz")
 
         actions: [
             Kirigami.Action {
+                text: i18n("Open")
+                icon.name: "document-open"
+                shortcut: "Ctrl+O"
+                displayHint: Kirigami.DisplayHint.KeepVisible
+                onTriggered: openDialog.open()
+            },
+            Kirigami.Action {
                 text: i18n("Walltz it")
                 icon.name: "document-save"
+                shortcut: "Ctrl+S"
                 displayHint: Kirigami.DisplayHint.KeepVisible
                 enabled: dropArea.fileCount > 0
                          && widthInput.length > 0 && heightInput.length > 0
                          && !processor.busy
                 onTriggered: processor.processQueue(dropArea.filePaths)
-            },
-            Kirigami.Action {
-                text: i18n("Set as wallpaper")
-                icon.name: "preferences-desktop-wallpaper"
-                displayHint: Kirigami.DisplayHint.KeepVisible
-                enabled: dropArea.fileCount === 1
-                         && widthInput.length > 0 && heightInput.length > 0
-                         && !processor.busy
                 Kirigami.Action {
-                    text: i18n("Desktop")
+                    text: i18n("Set as Desktop")
+                    enabled: dropArea.fileCount === 1
+                             && widthInput.length > 0 && heightInput.length > 0
+                             && !processor.busy
                     onTriggered: processor.processAndSetWallpaper(dropArea.filePaths[0], 0)
                 }
                 Kirigami.Action {
-                    text: i18n("Lockscreen")
+                    text: i18n("Set as Lockscreen")
+                    enabled: dropArea.fileCount === 1
+                             && widthInput.length > 0 && heightInput.length > 0
+                             && !processor.busy
                     onTriggered: processor.processAndSetWallpaper(dropArea.filePaths[0], 1)
                 }
                 Kirigami.Action {
-                    text: i18n("Both")
+                    text: i18n("Set as Both")
+                    enabled: dropArea.fileCount === 1
+                             && widthInput.length > 0 && heightInput.length > 0
+                             && !processor.busy
                     onTriggered: processor.processAndSetWallpaper(dropArea.filePaths[0], 2)
                 }
             },
             Kirigami.Action {
-                text: i18n("Undo tweaks")
+                text: i18n("Undo")
                 icon.name: "edit-undo"
-                enabled: dropArea.fileCount > 0
-                onTriggered: {
-                    processor.restoreState()
-                    previewDebounce.restart()
-                }
+                shortcut: "Ctrl+Z"
+                displayHint: Kirigami.DisplayHint.KeepVisible
+                enabled: processor.canUndo
+                onTriggered: processor.undo()
+            },
+            Kirigami.Action {
+                text: i18n("Redo")
+                icon.name: "edit-redo"
+                shortcut: "Ctrl+Shift+Z"
+                displayHint: Kirigami.DisplayHint.KeepVisible
+                enabled: processor.canRedo
+                onTriggered: processor.redo()
             },
             Kirigami.Action {
                 text: i18n("Presets")
@@ -87,12 +102,12 @@ Kirigami.ApplicationWindow {
 
         Component.onCompleted: {
             processor.detectScreenSize();
+            processor.loadSessionState();
         }
 
         ColumnLayout {
-            anchors.fill: parent
+            width: parent.width
             spacing: Kirigami.Units.smallSpacing
-            anchors.margins: Kirigami.Units.smallSpacing
 
             // === Drop area / preview ===
             Item {
@@ -144,28 +159,7 @@ Kirigami.ApplicationWindow {
 
                         onDropped: function (drop) {
                             if (drop.hasUrls && drop.urls.length > 0) {
-                                // F6: anchor the undo state before any tweaking
-                                processor.rememberState();
-                                var entries = [];
-                                var paths = [];
-                                for (var i = 0; i < drop.urls.length; ++i) {
-                                    var urlStr = drop.urls[i].toString();
-                                    if (urlStr.startsWith("file://"))
-                                        urlStr = decodeURIComponent(urlStr.substring(7));
-                                    if (urlStr.length > 0) {
-                                        paths.push(urlStr);
-                                        var pv = processor.generatePreview(urlStr);
-                                        entries.push({path: urlStr, previewUrl: pv});
-                                    }
-                                }
-                                fileList = entries;
-                                filePaths = paths;
-                                fileCount = paths.length;
-                                if (fileCount > 0)
-                                    previewContainer._pendingRenders = fileCount
-                                previewList.model = fileList;
-                                if (fileList.length > 0)
-                                    previewA.source = fileList[0].previewUrl;
+                                addFiles(drop.urls)
                                 drop.accept();
                             }
                         }
@@ -179,6 +173,27 @@ Kirigami.ApplicationWindow {
 
                         property int _pendingRenders: 0
                         readonly property bool renderInProgress: _pendingRenders > 0
+                        property string lastProcessedUrl: ""
+                        property bool showOriginal: false
+                        onShowOriginalChanged: {
+                            if (showOriginal) {
+                                if (dropArea.filePaths.length > 0) {
+                                    var o = processor.originalPreview(dropArea.filePaths[0], 600)
+                                    if (o.length > 0)
+                                        previewA.source = o
+                                }
+                            } else if (lastProcessedUrl.length > 0) {
+                                previewA.source = lastProcessedUrl
+                            }
+                        }
+
+                        // Press-and-hold on the preview shows the unprocessed
+                        // original (mobile compare convention); release returns
+                        // to the edit. Zero standing UI.
+                        TapHandler {
+                            enabled: dropArea.fileCount > 0
+                            onActiveChanged: previewContainer.showOriginal = active
+                        }
 
                         Image {
                             id: previewA
@@ -315,19 +330,22 @@ Kirigami.ApplicationWindow {
                                 to: processor.queueSize
                                 value: processor.queueProgress
                                 Layout.fillWidth: true
-                                Layout.preferredWidth: 200
+                                Layout.preferredWidth: Kirigami.Units.gridUnit * 11
                             }
                         }
                     }
                 }
             }
 
-            // === Resolution row ===
+            // === Output (merged resolution + aspect) ===
             RowLayout {
                 Layout.fillWidth: true
                 spacing: Kirigami.Units.smallSpacing
 
-                Item { Layout.fillWidth: true }
+                Controls.Label {
+                    text: i18n("Output")
+                    color: Kirigami.Theme.textColor
+                }
 
                 // Braille processing indicator
                 Controls.Label {
@@ -354,7 +372,7 @@ Kirigami.ApplicationWindow {
 
                 Controls.TextField {
                     id: widthInput
-                    Layout.preferredWidth: 80
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 4
                     inputMethodHints: Qt.ImhDigitsOnly
                     placeholderText: i18n("Width")
                     text: processor.targetWidth
@@ -364,24 +382,10 @@ Kirigami.ApplicationWindow {
                         if (!isNaN(v) && v > 0) processor.targetWidth = v;
                     }
                 }
-                Controls.ToolButton {
-                    id: swapBtn
-                    display: Controls.AbstractButton.IconOnly
-                    contentItem: ThemedIcon { source: "qrc:/icons/swap.svg" }
-                    hoverEnabled: true
-                    Controls.ToolTip.text: i18n("Swap width and height")
-                    Controls.ToolTip.visible: swapBtn.hovered
-                    Controls.ToolTip.delay: 400
-                    onClicked: {
-                        processor.aspectMode = 0;  // disable auto-recalc before swap
-                        var tmp = processor.targetWidth;
-                        processor.targetWidth = processor.targetHeight;
-                        processor.targetHeight = tmp;
-                    }
-                }
+                Controls.Label { text: "×"; color: Kirigami.Theme.disabledTextColor }
                 Controls.TextField {
                     id: heightInput
-                    Layout.preferredWidth: 80
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 4
                     inputMethodHints: Qt.ImhDigitsOnly
                     placeholderText: i18n("Height")
                     text: processor.targetHeight
@@ -393,6 +397,47 @@ Kirigami.ApplicationWindow {
                 }
 
                 Controls.ToolButton {
+                    id: swapBtn
+                    display: Controls.AbstractButton.IconOnly
+                    contentItem: ThemedIcon { source: "qrc:/icons/swap.svg" }
+                    hoverEnabled: true
+                    Controls.ToolTip.text: i18n("Swap width and height")
+                    Controls.ToolTip.visible: swapBtn.hovered
+                    Controls.ToolTip.delay: 400
+                    Accessible.name: i18n("Swap width and height")
+                    onClicked: {
+                        processor.aspectMode = 0;  // disable auto-recalc before swap
+                        var tmp = processor.targetWidth;
+                        processor.targetWidth = processor.targetHeight;
+                        processor.targetHeight = tmp;
+                    }
+                }
+
+                // Aspect ratios — a choice, not a keypad (single source of
+                // truth for the values stays in the processor).
+                Controls.ComboBox {
+                    id: aspectBox
+                    Layout.preferredWidth: 116
+                    textRole: "label"
+                    model: [
+                        { label: i18n("Free"), mode: 0 },
+                        { label: "1:1", mode: 1 },
+                        { label: "4:3", mode: 2 },
+                        { label: "16:10", mode: 4 },
+                        { label: "16:9", mode: 3 },
+                        { label: "21:9", mode: 5 },
+                        { label: "32:9", mode: 6 }
+                    ]
+                    currentIndex: {
+                        for (var i = 0; i < model.length; ++i)
+                            if (model[i].mode === processor.aspectMode) return i;
+                        return 0;
+                    }
+                    onActivated: function (index) { processor.aspectMode = model[index].mode }
+                    Accessible.name: i18n("Aspect ratio")
+                }
+
+                Controls.ToolButton {
                     id: resetResBtn
                     text: i18n("Detect")
                     display: Controls.AbstractButton.IconOnly
@@ -401,6 +446,7 @@ Kirigami.ApplicationWindow {
                     Controls.ToolTip.text: i18n("Reset to screen resolution (%1\u00D7%2)",
                                        processor.screenWidth, processor.screenHeight)
                     Controls.ToolTip.visible: resetResBtn.hovered
+                    Accessible.name: i18n("Reset to screen resolution")
                     onClicked: {
                         processor.aspectMode = 0;
                         processor.detectScreenSize();
@@ -415,6 +461,7 @@ Kirigami.ApplicationWindow {
                     Controls.ToolTip.text: i18n("Reset all effects")
                     Controls.ToolTip.visible: resetEffectsBtn.hovered
                     Controls.ToolTip.delay: 400
+                    Accessible.name: i18n("Reset all effects")
                     onClicked: {
                         processor.vignetteStrength = 0.0
                         processor.grainStrength = 0.0
@@ -431,107 +478,17 @@ Kirigami.ApplicationWindow {
                         previewDebounce.restart()
                     }
                 }
-
-                Item { Layout.fillWidth: true }
             }
 
-            // === Aspect ratio preset ===
-            Controls.ButtonGroup { id: ratioGroup }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: Kirigami.Units.smallSpacing
-                Layout.bottomMargin: Kirigami.Units.smallSpacing
-
-                Item { Layout.fillWidth: true }
-
-                RowLayout {
-                id: ratioRow
-                spacing: Kirigami.Units.smallSpacing
-
-                    // Generic zone
-                    Controls.Button {
-                        text: i18n("Free")
-                        checkable: true
-                        implicitWidth: Kirigami.Units.gridUnit * 4
-                        highlighted: checked
-                        Controls.ButtonGroup.group: ratioGroup
-                        checked: processor.aspectMode === 0
-                        onClicked: processor.aspectMode = 0
-                    }
-                    Controls.Button {
-                        text: "1:1"
-                        checkable: true
-                        implicitWidth: Kirigami.Units.gridUnit * 4
-                        highlighted: checked
-                        Controls.ButtonGroup.group: ratioGroup
-                        checked: processor.aspectMode === 1
-                        onClicked: processor.aspectMode = 1
-                    }
-                    Controls.Button {
-                        text: "4:3"
-                        checkable: true
-                        implicitWidth: Kirigami.Units.gridUnit * 4
-                        highlighted: checked
-                        Controls.ButtonGroup.group: ratioGroup
-                        checked: processor.aspectMode === 2
-                        onClicked: processor.aspectMode = 2
-                    }
-                    Controls.Button {
-                        text: "16:10"
-                        checkable: true
-                        implicitWidth: Kirigami.Units.gridUnit * 4
-                        highlighted: checked
-                        Controls.ButtonGroup.group: ratioGroup
-                        checked: processor.aspectMode === 4
-                        onClicked: processor.aspectMode = 4
-                    }
-
-                    // Wide zone
-                    Controls.Button {
-                        text: "16:9"
-                        checkable: true
-                        implicitWidth: Kirigami.Units.gridUnit * 4
-                        highlighted: checked
-                        Controls.ButtonGroup.group: ratioGroup
-                        checked: processor.aspectMode === 3
-                        onClicked: processor.aspectMode = 3
-                    }
-                    Controls.Button {
-                        text: "21:9"
-                        checkable: true
-                        implicitWidth: Kirigami.Units.gridUnit * 4
-                        highlighted: checked
-                        Controls.ButtonGroup.group: ratioGroup
-                        checked: processor.aspectMode === 5
-                        onClicked: processor.aspectMode = 5
-                    }
-                    Controls.Button {
-                        text: "32:9"
-                        checkable: true
-                        implicitWidth: Kirigami.Units.gridUnit * 4
-                        highlighted: checked
-                        Controls.ButtonGroup.group: ratioGroup
-                        checked: processor.aspectMode === 6
-                        onClicked: processor.aspectMode = 6
-                    }
-                }
-
-                Item { Layout.fillWidth: true }
-            }
-
-            // ── Two-column split (main + effects) ──
-            RowLayout {
+            // ── Single column: Background and Refine groups ──
+            ColumnLayout {
                 Layout.fillWidth: true
                 spacing: Kirigami.Units.largeSpacing
 
-                ColumnLayout {
-                    id: leftColumn
+                CollapsibleSection {
+                    title: i18n("Background")
+                    expanded: true
                     Layout.fillWidth: true
-                    Layout.minimumWidth: Kirigami.Units.gridUnit * 28
-                    Layout.preferredWidth: Kirigami.Units.gridUnit * 28
-                    Layout.alignment: Qt.AlignTop
-                    spacing: Kirigami.Units.smallSpacing
 
             // ── Mode toggle (always visible) ──
             Controls.ButtonGroup { id: modeGroup }
@@ -541,12 +498,10 @@ Kirigami.ApplicationWindow {
                 spacing: Kirigami.Units.smallSpacing
                 Layout.bottomMargin: Kirigami.Units.smallSpacing
 
-                Item { Layout.fillWidth: true }
-
                 Controls.Button {
                     text: i18n("Blur")
                     checkable: true
-                    implicitWidth: Kirigami.Units.gridUnit * 7
+                    Layout.fillWidth: true
                     highlighted: checked
                     checked: processor.blurMode
                     onClicked: {
@@ -558,7 +513,7 @@ Kirigami.ApplicationWindow {
                 Controls.Button {
                     text: i18n("Colour")
                     checkable: true
-                    implicitWidth: Kirigami.Units.gridUnit * 7
+                    Layout.fillWidth: true
                     highlighted: checked
                     checked: !processor.blurMode && !processor.bgPatternEnabled
                     onClicked: {
@@ -570,7 +525,7 @@ Kirigami.ApplicationWindow {
                 Controls.Button {
                     text: i18n("Pattern")
                     checkable: true
-                    implicitWidth: Kirigami.Units.gridUnit * 7
+                    Layout.fillWidth: true
                     highlighted: checked
                     checked: !processor.blurMode && processor.bgPatternEnabled
                     onClicked: {
@@ -579,68 +534,46 @@ Kirigami.ApplicationWindow {
                     }
                     Controls.ButtonGroup.group: modeGroup
                 }
-
-                Item { Layout.fillWidth: true }
             }
 
-            // ── Blur preset buttons (visible when Blur mode active) ──
-            RowLayout {
+            // ── Blur preset thumbnails (visible when Blur mode active) ──
+            // Live preset browser: each tile is the current image rendered
+            // with that preset (recognition over recall). Disk-cached per
+            // (source, preset); rebinds on every new drop via filePaths.
+            GridLayout {
                 visible: processor.blurMode
                 Layout.fillWidth: true
+                columns: 8
+                columnSpacing: Kirigami.Units.smallSpacing
+                rowSpacing: Kirigami.Units.smallSpacing
                 Layout.bottomMargin: Kirigami.Units.smallSpacing
 
-                Item { Layout.fillWidth: true }
+                Repeater {
+                    model: processor.blurPresetNames
 
-                Controls.ButtonGroup { id: blurPresetGroup }
+                    PatternTile {
+                        required property int index
+                        required property string modelData
 
-                GridLayout {
-                    columns: 5
-                    columnSpacing: Kirigami.Units.smallSpacing
-                    rowSpacing: Kirigami.Units.smallSpacing
-
-                    Repeater {
-                        model: processor.blurPresetNames
-
-                        Controls.Button {
-                            required property int index
-                            required property string modelData
-
-                            text: modelData
-                            checkable: true
-                            implicitWidth: Kirigami.Units.gridUnit * 7
-                            highlighted: checked
-                            Layout.fillWidth: true
-                            Layout.maximumWidth: Kirigami.Units.gridUnit * 7
-                            Layout.alignment: Qt.AlignHCenter
-                            Controls.ButtonGroup.group: blurPresetGroup
-                            checked: processor.blurPresetIndex === index
-                            onClicked: {
-                                processor.blurPresetIndex = index
-                                previewDebounce.restart()
-                            }
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 64
+                        tileName: modelData
+                        thumbSize: 64
+                        thumbSource: dropArea.filePaths.length > 0
+                                     ? processor.blurPresetThumbnail(
+                                           dropArea.filePaths[0], index, 64)
+                                     : ""
+                        selected: processor.blurPresetIndex === index
+                        onTileClicked: {
+                            processor.blurPresetIndex = index
+                            previewDebounce.restart()
                         }
                     }
                 }
-
-                Item { Layout.fillWidth: true }
             }
 
             // ── Colour controls (outside accordion, above sliders) ──
             Controls.ButtonGroup { id: fillGroup }
-
-            Timer {
-                id: moodPreviewTimer
-                interval: 200
-                onTriggered: {
-                    // Cancel the slower previewDebounce — we handle the update now
-                    previewDebounce.stop()
-                    if (dropArea.fileCount > 0 && dropArea.filePaths.length > 0) {
-                        var url = processor.generatePreview(dropArea.filePaths[0])
-                        if (url.length > 0)
-                            crossfadePreview(url + "?t=" + Date.now())
-                    }
-                }
-            }
 
             // Style toggle: Solid / Gradient / Auto
             RowLayout {
@@ -649,12 +582,10 @@ Kirigami.ApplicationWindow {
                 visible: !processor.blurMode
                 Layout.bottomMargin: Kirigami.Units.smallSpacing
 
-                Item { Layout.fillWidth: true }
-
                 Controls.Button {
                     text: i18n("Solid")
                     checkable: true
-                    implicitWidth: Kirigami.Units.gridUnit * 7
+                    Layout.fillWidth: true
                     highlighted: checked
                     checked: processor.bgGradientStyle === 0
                     onClicked: processor.bgGradientStyle = 0
@@ -663,7 +594,7 @@ Kirigami.ApplicationWindow {
                 Controls.Button {
                     text: i18n("Gradient")
                     checkable: true
-                    implicitWidth: Kirigami.Units.gridUnit * 7
+                    Layout.fillWidth: true
                     highlighted: checked
                     checked: processor.bgGradientStyle === 1
                     onClicked: processor.bgGradientStyle = 1
@@ -672,14 +603,12 @@ Kirigami.ApplicationWindow {
                 Controls.Button {
                     text: i18n("Mood")
                     checkable: true
-                    implicitWidth: Kirigami.Units.gridUnit * 7
+                    Layout.fillWidth: true
                     highlighted: checked
                     checked: processor.bgGradientStyle === 2
                     onClicked: processor.bgGradientStyle = 2
                     Controls.ButtonGroup.group: fillGroup
                 }
-
-                Item { Layout.fillWidth: true }
             }
 
             // Solid colour picker
@@ -688,8 +617,6 @@ Kirigami.ApplicationWindow {
                 Layout.fillWidth: true
                 spacing: Kirigami.Units.smallSpacing
                 Layout.bottomMargin: Kirigami.Units.smallSpacing
-
-                Item { Layout.fillWidth: true }
 
                 // Auto — star indicator
                 Rectangle {
@@ -766,16 +693,13 @@ Kirigami.ApplicationWindow {
                     Controls.ToolTip.visible: hovered
                     Controls.ToolTip.delay: 400
                 }
-
-                Item { Layout.fillWidth: true }
             }
 
-            // Gradient preset picker (Gradient mode) — 6-col grid
+            // Gradient preset picker (Gradient mode) — 6-col grid, fills width
             GridLayout {
                 id: gradientGrid
                 visible: !processor.blurMode && processor.bgGradientStyle === 1
-                Layout.fillWidth: false
-                Layout.alignment: Qt.AlignHCenter
+                Layout.fillWidth: true
                 columns: 6
                 columnSpacing: Kirigami.Units.smallSpacing
                 rowSpacing: Kirigami.Units.smallSpacing
@@ -788,6 +712,7 @@ Kirigami.ApplicationWindow {
                         id: presetDelegate
                         required property int index
 
+                        Layout.fillWidth: true
                         Layout.preferredWidth: 56
                         Layout.preferredHeight: 40
                         radius: Kirigami.Units.cornerRadius
@@ -843,7 +768,7 @@ Kirigami.ApplicationWindow {
                                 return
                             processor.autoMood = index
                             processor.useV2 = false
-                            moodPreviewTimer.restart()
+                            previewDebounce.restart()
                         }
                         Layout.fillWidth: true
                     }
@@ -870,7 +795,7 @@ Kirigami.ApplicationWindow {
                                 return
                             processor.autoMood = index
                             processor.useV2 = true
-                            moodPreviewTimer.restart()
+                            previewDebounce.restart()
                         }
                         Layout.fillWidth: true
                     }
@@ -910,7 +835,6 @@ Kirigami.ApplicationWindow {
                             checkable: true
                             highlighted: checked
                             Layout.fillWidth: true
-                            Layout.maximumWidth: Kirigami.Units.gridUnit * 7
                             Controls.ButtonGroup.group: patternCatGroup
                             checked: {
                                 if (index === 0)
@@ -920,7 +844,6 @@ Kirigami.ApplicationWindow {
                             onClicked: {
                                 patternControls.patternCatIndex = index
                             }
-                            Layout.alignment: Qt.AlignHCenter
                         }
                     }
                 }
@@ -934,8 +857,7 @@ Kirigami.ApplicationWindow {
 
                     // Pattern-mode toggle row
                     RowLayout {
-                        Layout.fillWidth: false
-                        Layout.alignment: Qt.AlignHCenter
+                        Layout.fillWidth: true
                         spacing: Kirigami.Units.smallSpacing
                         Layout.bottomMargin: Kirigami.Units.smallSpacing
 
@@ -995,57 +917,21 @@ Kirigami.ApplicationWindow {
                                 model: patternControls.patternCatIndex === 0
                                        ? processor.svgGeoPatternCount() : 0
 
-                                delegate: Rectangle {
+                                delegate: PatternTile {
                                     required property int index
-                                    readonly property int typeIdx: processor.svgGeoOffset() + index
 
-                                    implicitWidth: 52
-                                    implicitHeight: 52
-                                    radius: Kirigami.Units.cornerRadius
-                                    border.width: {
+                                    typeIdx: processor.svgGeoOffset() + index
+                                    thumbSource: processor.svgGeoPatternThumbnail(index, 48)
+                                    selected: processor.bgPatternType === typeIdx
+                                    mixMode: mixSwitch.checked
+                                    mixSelected: processor.bgPatternMixMotifs.indexOf(typeIdx) >= 0
+                                    onTileClicked: {
                                         if (mixSwitch.checked) {
-                                            var mixList = processor.bgPatternMixMotifs
-                                            return mixList.indexOf(typeIdx) >= 0 ? 3 : 0
+                                            processor.toggleMixMotif(typeIdx)
+                                        } else {
+                                            processor.bgPatternType = typeIdx
                                         }
-                                        return processor.bgPatternType === typeIdx ? 3 : 1
-                                    }
-                                    border.color: {
-                                        if (mixSwitch.checked) {
-                                            var mixList = processor.bgPatternMixMotifs
-                                            return mixList.indexOf(typeIdx) >= 0
-                                                   ? Kirigami.Theme.highlightColor
-                                                   : Kirigami.Theme.textColor
-                                        }
-                                        return processor.bgPatternType === typeIdx
-                                               ? Kirigami.Theme.highlightColor
-                                               : Kirigami.Theme.textColor
-                                    }
-                                    opacity: mixSwitch.checked ? (function() {
-                                        var mixList = processor.bgPatternMixMotifs
-                                        return mixList.indexOf(typeIdx) >= 0 ? 1.0 : 0.4
-                                    })() : 1.0
-
-                                    Image {
-                                        anchors.fill: parent
-                                        anchors.margins: 2
-                                        source: processor.svgGeoPatternThumbnail(index, 48)
-                                        fillMode: Image.PreserveAspectFit
-                                        cache: false
-                                        sourceSize.width: 48
-                                        sourceSize.height: 48
-                                    }
-
-                                    Controls.Button {
-                                        anchors.fill: parent
-                                        opacity: 0
-                                        onClicked: {
-                                            if (mixSwitch.checked) {
-                                                processor.toggleMixMotif(typeIdx)
-                                            } else {
-                                                processor.bgPatternType = typeIdx
-                                            }
-                                            previewDebounce.restart()
-                                        }
+                                        previewDebounce.restart()
                                     }
                                 }
                             }
@@ -1056,56 +942,21 @@ Kirigami.ApplicationWindow {
                                 model: patternControls.patternCatIndex === 1
                                        ? processor.geometricPatternCount() : 0
 
-                                delegate: Rectangle {
+                                delegate: PatternTile {
                                     required property int index
 
-                                    implicitWidth: 52
-                                    implicitHeight: 52
-                                    radius: Kirigami.Units.cornerRadius
-                                    border.width: {
+                                    typeIdx: index
+                                    thumbSource: processor.geometricPatternThumbnail(index, 48)
+                                    selected: processor.bgPatternType === index
+                                    mixMode: mixSwitch.checked
+                                    mixSelected: processor.bgPatternMixMotifs.indexOf(index) >= 0
+                                    onTileClicked: {
                                         if (mixSwitch.checked) {
-                                            var mixList = processor.bgPatternMixMotifs
-                                            return mixList.indexOf(index) >= 0 ? 3 : 0
+                                            processor.toggleMixMotif(index)
+                                        } else {
+                                            processor.bgPatternType = index
                                         }
-                                        return processor.bgPatternType === index ? 3 : 1
-                                    }
-                                    border.color: {
-                                        if (mixSwitch.checked) {
-                                            var mixList = processor.bgPatternMixMotifs
-                                            return mixList.indexOf(index) >= 0
-                                                   ? Kirigami.Theme.highlightColor
-                                                   : Kirigami.Theme.textColor
-                                        }
-                                        return processor.bgPatternType === index
-                                               ? Kirigami.Theme.highlightColor
-                                               : Kirigami.Theme.textColor
-                                    }
-                                    opacity: mixSwitch.checked ? (function() {
-                                        var mixList = processor.bgPatternMixMotifs
-                                        return mixList.indexOf(index) >= 0 ? 1.0 : 0.4
-                                    })() : 1.0
-
-                                    Image {
-                                        anchors.fill: parent
-                                        anchors.margins: 2
-                                        source: processor.geometricPatternThumbnail(index, 48)
-                                        fillMode: Image.PreserveAspectFit
-                                        cache: false
-                                        sourceSize.width: 48
-                                        sourceSize.height: 48
-                                    }
-
-                                    Controls.Button {
-                                        anchors.fill: parent
-                                        opacity: 0
-                                        onClicked: {
-                                            if (mixSwitch.checked) {
-                                                processor.toggleMixMotif(index)
-                                            } else {
-                                                processor.bgPatternType = index
-                                            }
-                                            previewDebounce.restart()
-                                        }
+                                        previewDebounce.restart()
                                     }
                                 }
                             }
@@ -1125,59 +976,22 @@ Kirigami.ApplicationWindow {
                                            return result
                                        })() : []
 
-                                delegate: Rectangle {
+                                delegate: PatternTile {
                                     required property int modelData
 
-                                    implicitWidth: 52
-                                    implicitHeight: 52
-                                    radius: Kirigami.Units.cornerRadius
-                                    border.width: {
+                                    typeIdx: processor.motifOffset() + modelData
+                                    thumbSource: processor.motifPatternThumbnail(modelData, 48)
+                                    selected: processor.bgPatternType === (processor.motifOffset() + modelData)
+                                    mixMode: mixSwitch.checked
+                                    mixSelected: processor.bgPatternMixMotifs.indexOf(processor.motifOffset() + modelData) >= 0
+                                    onTileClicked: {
                                         var typeIdx = processor.motifOffset() + modelData
                                         if (mixSwitch.checked) {
-                                            var mixList = processor.bgPatternMixMotifs
-                                            return mixList.indexOf(typeIdx) >= 0 ? 3 : 0
+                                            processor.toggleMixMotif(typeIdx)
+                                        } else {
+                                            processor.bgPatternType = typeIdx
                                         }
-                                        return processor.bgPatternType === typeIdx ? 3 : 1
-                                    }
-                                    border.color: {
-                                        if (mixSwitch.checked) {
-                                            var mixList = processor.bgPatternMixMotifs
-                                            return mixList.indexOf(processor.motifOffset() + modelData) >= 0
-                                                   ? Kirigami.Theme.highlightColor
-                                                   : Kirigami.Theme.textColor
-                                        }
-                                        var typeIdx = processor.motifOffset() + modelData
-                                        return processor.bgPatternType === typeIdx
-                                               ? Kirigami.Theme.highlightColor
-                                               : Kirigami.Theme.textColor
-                                    }
-                                    opacity: mixSwitch.checked ? (function() {
-                                        var mixList = processor.bgPatternMixMotifs
-                                        return mixList.indexOf(processor.motifOffset() + modelData) >= 0 ? 1.0 : 0.4
-                                    })() : 1.0
-
-                                    Image {
-                                        anchors.fill: parent
-                                        anchors.margins: 2
-                                        source: processor.motifPatternThumbnail(modelData, 48)
-                                        fillMode: Image.PreserveAspectFit
-                                        cache: false
-                                        sourceSize.width: 48
-                                        sourceSize.height: 48
-                                    }
-
-                                    Controls.Button {
-                                        anchors.fill: parent
-                                        opacity: 0
-                                        onClicked: {
-                                            var typeIdx = processor.motifOffset() + modelData
-                                            if (mixSwitch.checked) {
-                                                processor.toggleMixMotif(typeIdx)
-                                            } else {
-                                                processor.bgPatternType = typeIdx
-                                            }
-                                            previewDebounce.restart()
-                                        }
+                                        previewDebounce.restart()
                                     }
                                 }
                             }
@@ -1188,424 +1002,195 @@ Kirigami.ApplicationWindow {
 
             }
 
-            }  // end of leftColumn
+            }  // end of Background group
 
-            // ── Elegant vertical separator ──
-            Rectangle {
-                Layout.fillHeight: true
-                Layout.topMargin: Kirigami.Units.smallSpacing
-                Layout.preferredWidth: 1
-                color: Kirigami.Theme.disabledTextColor
-                opacity: 0.25
-            }
+            CollapsibleSection {
+                title: i18n("Refine")
+                expanded: true
+                Layout.fillWidth: true
 
-            // ── Right column: effects ──
-            ColumnLayout {
-                id: rightColumn
-                Layout.preferredWidth: Kirigami.Units.gridUnit * 14
-                Layout.minimumWidth: Kirigami.Units.gridUnit * 14
-                Layout.maximumWidth: Kirigami.Units.gridUnit * 14
-                Layout.alignment: Qt.AlignTop
-                Layout.topMargin: Kirigami.Units.largeSpacing
-                spacing: Kirigami.Units.smallSpacing
-
-                Controls.Label {
-                    text: i18n("Effects")
-                    font.bold: true
-                    color: Kirigami.Theme.textColor
-                    horizontalAlignment: Text.AlignHCenter
-                    Layout.fillWidth: true
-                }
-
-                GridLayout {
-                    Layout.fillWidth: true
-                    Layout.bottomMargin: Kirigami.Units.smallSpacing
-                    columns: 2
-                    columnSpacing: Kirigami.Units.smallSpacing
-                    rowSpacing: 2
-
-                    Controls.ToolButton {
-                        display: Controls.AbstractButton.IconOnly
-                        contentItem: ThemedIcon { source: "qrc:/icons/vignette.svg" }
-                        Controls.ToolTip.text: i18n("Reset Vignette")
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onClicked: {
-                            processor.vignetteStrength = 0.0
-                            previewDebounce.restart()
-                        }
-                    }
-                    Controls.Slider {
-                        Layout.fillWidth: true
-                        from: 0; to: 1.0; stepSize: 0.05
-                        value: processor.vignetteStrength
-                        Controls.ToolTip.text: i18n("%1%", Math.round(processor.vignetteStrength * 100))
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onMoved: {
-                            processor.vignetteStrength = value
-                            previewDebounce.restart()
-                        }
-                    }
-
-                    Controls.ToolButton {
-                        display: Controls.AbstractButton.IconOnly
-                        contentItem: ThemedIcon { source: "qrc:/icons/grain.svg" }
-                        Controls.ToolTip.text: i18n("Reset Grain")
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onClicked: {
-                            processor.grainStrength = 0.0
-                            previewDebounce.restart()
-                        }
-                    }
-                    Controls.Slider {
-                        Layout.fillWidth: true
-                        from: 0; to: 1.0; stepSize: 0.05
-                        value: processor.grainStrength
-                        Controls.ToolTip.text: i18n("%1%", Math.round(processor.grainStrength * 100))
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onMoved: {
-                            processor.grainStrength = value
-                            previewDebounce.restart()
-                        }
-                    }
-
-                    Controls.ToolButton {
-                        display: Controls.AbstractButton.IconOnly
-                        contentItem: ThemedIcon { source: "qrc:/icons/chromatic-aberration.svg" }
-                        Controls.ToolTip.text: i18n("Reset Chromatic Aberration")
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onClicked: {
-                            processor.caStrength = 0.0
-                            previewDebounce.restart()
-                        }
-                    }
-                    Controls.Slider {
-                        Layout.fillWidth: true
-                        from: 0; to: 1.0; stepSize: 0.05
-                        value: processor.caStrength
-                        Controls.ToolTip.text: i18n("%1%", Math.round(processor.caStrength * 100))
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onMoved: {
-                            processor.caStrength = value
-                            previewDebounce.restart()
-                        }
-                    }
-
-                    Controls.ToolButton {
-                        display: Controls.AbstractButton.IconOnly
-                        contentItem: ThemedIcon { source: "qrc:/icons/frame.svg" }
-                        Controls.ToolTip.text: i18n("Reset Photo Frame")
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onClicked: {
-                            processor.photoFrameWidth = 5
-                            processor.photoFrame = true
-                            previewDebounce.restart()
-                        }
-                    }
-                    Controls.Slider {
-                        id: frameWidthSlider
-                        Layout.fillWidth: true
-                        from: 0; to: 25; stepSize: 1
-                        value: processor.photoFrameWidth
-                        Controls.ToolTip.text: processor.photoFrameWidth === 0
-                                      ? i18n("Off")
-                                      : i18n("%1%", processor.photoFrameWidth)
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onMoved: {
-                            processor.photoFrameWidth = value
-                            if (value > 0) {
-                                processor.photoFrame = true
-                            } else {
-                                processor.photoFrame = false
-                            }
-                            previewDebounce.restart()
-                        }
-                    }
-                }
-
-
-
-                Controls.Label {
-                    text: i18n("Background")
-                    font.bold: true
-                    color: Kirigami.Theme.textColor
-                    horizontalAlignment: Text.AlignHCenter
-                    Layout.fillWidth: true
-                    visible: processor.blurMode
-                }
-
-                // ── right pane blur sliders ──
-
+                // F, justified: two slider rows per line, tracks flex to fill —
+                // no dead space, values right-aligned at the cell edge.
                 GridLayout {
                     Layout.fillWidth: true
                     columns: 2
-                    columnSpacing: Kirigami.Units.smallSpacing
-                    rowSpacing: 2
-                    visible: processor.blurMode
+                    columnSpacing: Kirigami.Units.largeSpacing
+                    rowSpacing: Kirigami.Units.smallSpacing
 
-                    Controls.ToolButton {
-                        display: Controls.AbstractButton.IconOnly
-                        contentItem: ThemedIcon { source: "qrc:/icons/blur.svg" }
-                        Controls.ToolTip.text: i18n("Reset Blur")
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onClicked: {
-                            processor.blurRadius = processor.defaultBlurRadius()
-                            previewDebounce.restart()
-                        }
-                    }
-                    Controls.Slider {
-                        id: blurSlider
-                        Layout.fillWidth: true
+                    SliderRow {
+                        iconSource: "qrc:/icons/blur.svg"
+                        resetLabel: i18n("Reset Blur")
+                        resetValue: processor.defaultBlurRadius()
                         from: 0; to: 120; stepSize: 1
                         value: processor.blurRadius
-                        Controls.ToolTip.text: processor.blurRadius === 0
+                        displayText: processor.blurRadius === 0
                                       ? i18n("Auto")
                                       : i18n("%1 px", processor.blurRadius)
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onMoved: processor.blurRadius = value
+                        onUserMoved: processor.blurRadius = value
                     }
 
-                    Controls.ToolButton {
-                        display: Controls.AbstractButton.IconOnly
-                        contentItem: ThemedIcon { source: "qrc:/icons/saturation.svg" }
-                        Controls.ToolTip.text: i18n("Reset Saturation")
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onClicked: {
-                            processor.saturationFactor = processor.defaultSaturation()
-                            previewDebounce.restart()
-                        }
-                    }
-                    Controls.Slider {
-                        id: satSlider
-                        Layout.fillWidth: true
+                    SliderRow {
+                        iconSource: "qrc:/icons/saturation.svg"
+                        resetLabel: i18n("Reset Saturation")
+                        resetValue: processor.defaultSaturation() * 10
                         from: 0; to: 30; stepSize: 1
-                        value: processor.saturationFactor * 10
-                        Controls.ToolTip.text: i18n("%1×", processor.saturationFactor.toFixed(1))
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onMoved: processor.saturationFactor = value / 10.0
+                        value: Math.round(processor.saturationFactor * 10)
+                        displayText: i18n("%1×", processor.saturationFactor.toFixed(1))
+                        onUserMoved: processor.saturationFactor = value / 10.0
                     }
 
-                    Controls.ToolButton {
-                        display: Controls.AbstractButton.IconOnly
-                        contentItem: ThemedIcon { source: "qrc:/icons/rotation.svg" }
-                        Controls.ToolTip.text: i18n("Reset Rotation")
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onClicked: {
-                            processor.bgBlurAngle = processor.defaultBgBlurAngle()
-                            previewDebounce.restart()
-                        }
-                    }
-                    Controls.Slider {
-                        id: bgRotSlider
-                        Layout.fillWidth: true
+                    SliderRow {
+                        iconSource: "qrc:/icons/rotation.svg"
+                        resetLabel: i18n("Reset Rotation")
+                        resetValue: processor.defaultBgBlurAngle()
                         from: 0; to: 360; stepSize: 1
                         value: processor.bgBlurAngle
-                        Controls.ToolTip.text: i18n("%1°", processor.bgBlurAngle)
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onMoved: processor.bgBlurAngle = value
+                        displayText: i18n("%1°", processor.bgBlurAngle)
+                        onUserMoved: processor.bgBlurAngle = value
                     }
-                }
-
-                Controls.Label {
-                    text: i18n("Zoom")
-                    font.bold: true
-                    color: Kirigami.Theme.textColor
-                    horizontalAlignment: Text.AlignHCenter
-                    Layout.fillWidth: true
-                }
-
-                GridLayout {
-                    Layout.fillWidth: true
-                    columns: 2
-                    columnSpacing: Kirigami.Units.smallSpacing
-                    rowSpacing: 2
 
                     // Background zoom (blur-mode background only)
-                    Controls.ToolButton {
+                    SliderRow {
                         visible: processor.blurMode
-                        display: Controls.AbstractButton.IconOnly
-                        contentItem: ThemedIcon { source: "qrc:/icons/zoom.svg" }
-                        Controls.ToolTip.text: i18n("Reset Background Zoom")
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onClicked: {
-                            processor.bgZoom = processor.defaultBgZoom()
-                            previewDebounce.restart()
-                        }
-                    }
-                    Controls.Slider {
-                        id: zoomSlider
-                        visible: processor.blurMode
-                        Layout.fillWidth: true
+                        iconSource: "qrc:/icons/zoom.svg"
+                        resetLabel: i18n("Reset Background Zoom")
+                        resetValue: processor.defaultBgZoom() * 10
                         from: 5; to: 30; stepSize: 1
                         value: Math.round(processor.bgZoom * 10)
-                        Controls.ToolTip.text: i18n("%1%", Math.round(processor.bgZoom * 100))
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onMoved: processor.bgZoom = value / 10.0
+                        displayText: i18n("%1%", Math.round(processor.bgZoom * 100))
+                        onUserMoved: processor.bgZoom = value / 10.0
                     }
 
                     // Foreground zoom (rect-scaling, whole picture incl. frame)
-                    Controls.ToolButton {
-                        display: Controls.AbstractButton.IconOnly
-                        contentItem: ThemedIcon { source: "qrc:/icons/zoom-center.svg" }
-                        Controls.ToolTip.text: i18n("Reset Picture Zoom")
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onClicked: {
-                            processor.fgZoom = processor.defaultFgZoom()
-                            previewDebounce.restart()
-                        }
-                    }
-                    Controls.Slider {
-                        Layout.fillWidth: true
+                    SliderRow {
+                        iconSource: "qrc:/icons/zoom-center.svg"
+                        resetLabel: i18n("Reset Picture Zoom")
+                        resetValue: processor.defaultFgZoom()
                         from: processor.fgZoomMin; to: processor.fgZoomMax; stepSize: 0.01
                         value: processor.fgZoom
-                        Controls.ToolTip.text: i18n("%1%", Math.round(processor.fgZoom * 100))
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onMoved: {
+                        displayText: i18n("%1%", Math.round(processor.fgZoom * 100))
+                        onUserMoved: {
                             processor.fgZoom = value
                             previewDebounce.restart()
                         }
                     }
 
                     // PiP zoom (content magnify inside fixed rect, margins stay put)
-                    Controls.ToolButton {
-                        display: Controls.AbstractButton.IconOnly
-                        contentItem: ThemedIcon { source: "qrc:/icons/pip.svg" }
-                        Controls.ToolTip.text: i18n("Reset PiP Zoom")
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onClicked: {
-                            processor.pipZoom = processor.defaultPipZoom()
-                            previewDebounce.restart()
-                        }
-                    }
-                    Controls.Slider {
-                        Layout.fillWidth: true
+                    SliderRow {
+                        iconSource: "qrc:/icons/pip.svg"
+                        resetLabel: i18n("Reset PiP Zoom")
+                        resetValue: processor.defaultPipZoom()
                         from: 1.0; to: 4.0; stepSize: 0.05
                         value: processor.pipZoom
-                        Controls.ToolTip.text: i18n("%1%", Math.round(processor.pipZoom * 100))
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onMoved: {
+                        displayText: i18n("%1%", Math.round(processor.pipZoom * 100))
+                        onUserMoved: {
                             processor.pipZoom = value
                             previewDebounce.restart()
                         }
                     }
-                }
 
-                Controls.Label {
-                    text: i18n("Page")
-                    font.bold: true
-                    color: Kirigami.Theme.textColor
-                    horizontalAlignment: Text.AlignHCenter
-                    Layout.fillWidth: true
-                    visible: !processor.blurMode && dropArea.fileList.length > 0
-                }
-
-                GridLayout {
-                    Layout.fillWidth: true
-                    visible: !processor.blurMode && dropArea.fileList.length > 0
-                    Layout.bottomMargin: Kirigami.Units.smallSpacing
-                    columns: 2
-                    columnSpacing: Kirigami.Units.smallSpacing
-                    rowSpacing: 2
-
-                    // Gradient Angle
-                    Controls.ToolButton {
-                        visible: !processor.blurMode && processor.bgGradientStyle > 0
-                        display: Controls.AbstractButton.IconOnly
-                        contentItem: ThemedIcon { source: "qrc:/icons/angle.svg" }
-                        Controls.ToolTip.text: i18n("Reset Angle")
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onClicked: {
-                            processor.gradientAngle = processor.defaultGradientAngle()
+                    SliderRow {
+                        iconSource: "qrc:/icons/vignette.svg"
+                        resetLabel: i18n("Reset Vignette")
+                        resetValue: 0.0
+                        from: 0; to: 1.0; stepSize: 0.05
+                        value: processor.vignetteStrength
+                        displayText: i18n("%1%", Math.round(processor.vignetteStrength * 100))
+                        onUserMoved: {
+                            processor.vignetteStrength = value
                             previewDebounce.restart()
                         }
                     }
-                    Controls.Slider {
+
+                    SliderRow {
+                        iconSource: "qrc:/icons/grain.svg"
+                        resetLabel: i18n("Reset Grain")
+                        resetValue: 0.0
+                        from: 0; to: 1.0; stepSize: 0.05
+                        value: processor.grainStrength
+                        displayText: i18n("%1%", Math.round(processor.grainStrength * 100))
+                        onUserMoved: {
+                            processor.grainStrength = value
+                            previewDebounce.restart()
+                        }
+                    }
+
+                    SliderRow {
+                        iconSource: "qrc:/icons/chromatic-aberration.svg"
+                        resetLabel: i18n("Reset Chromatic Aberration")
+                        resetValue: 0.0
+                        from: 0; to: 1.0; stepSize: 0.05
+                        value: processor.caStrength
+                        displayText: i18n("%1%", Math.round(processor.caStrength * 100))
+                        onUserMoved: {
+                            processor.caStrength = value
+                            previewDebounce.restart()
+                        }
+                    }
+
+                    SliderRow {
+                        iconSource: "qrc:/icons/frame.svg"
+                        resetLabel: i18n("Reset Photo Frame")
+                        resetAction: function () {
+                            processor.photoFrameWidth = 5
+                            processor.photoFrame = true
+                        }
+                        from: 0; to: 25; stepSize: 1
+                        value: processor.photoFrameWidth
+                        displayText: processor.photoFrameWidth === 0
+                                      ? i18n("Off")
+                                      : i18n("%1%", processor.photoFrameWidth)
+                        onUserMoved: {
+                            processor.photoFrameWidth = value
+                            processor.photoFrame = value > 0
+                            previewDebounce.restart()
+                        }
+                    }
+
+                    // Gradient Angle
+                    SliderRow {
                         visible: !processor.blurMode && processor.bgGradientStyle > 0
-                        Layout.fillWidth: true
+                        iconSource: "qrc:/icons/angle.svg"
+                        resetLabel: i18n("Reset Angle")
+                        resetValue: processor.defaultGradientAngle()
                         from: 0; to: 360; stepSize: 1
                         value: processor.gradientAngle
-                        Controls.ToolTip.text: i18n("%1°", processor.gradientAngle)
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onMoved: processor.gradientAngle = value
+                        displayText: i18n("%1°", processor.gradientAngle)
+                        onUserMoved: processor.gradientAngle = value
                     }
 
                     // Pattern Scale
-                    Controls.ToolButton {
+                    SliderRow {
                         visible: !processor.blurMode && processor.bgPatternEnabled
-                        display: Controls.AbstractButton.IconOnly
-                        contentItem: ThemedIcon { source: "qrc:/icons/zoom.svg" }
-                        Controls.ToolTip.text: i18n("Reset Scale")
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onClicked: {
-                            processor.bgPatternScale = 1.0
-                            previewDebounce.restart()
-                        }
-                    }
-                    Controls.Slider {
-                        visible: !processor.blurMode && processor.bgPatternEnabled
-                        Layout.fillWidth: true
+                        iconSource: "qrc:/icons/zoom.svg"
+                        resetLabel: i18n("Reset Scale")
+                        resetValue: 10
                         from: 3; to: 30; stepSize: 1
                         value: Math.round(processor.bgPatternScale * 10)
-                        Controls.ToolTip.text: i18n("%1%", Math.round(processor.bgPatternScale * 100))
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onMoved: {
+                        displayText: i18n("%1%", Math.round(processor.bgPatternScale * 100))
+                        onUserMoved: {
                             processor.bgPatternScale = value / 10.0
                             previewDebounce.restart()
                         }
                     }
 
                     // Pattern Spacing
-                    Controls.ToolButton {
+                    SliderRow {
                         visible: !processor.blurMode && processor.bgPatternEnabled && patternControls.patternCatIndex !== 1
-                        display: Controls.AbstractButton.IconOnly
-                        contentItem: ThemedIcon { source: "qrc:/icons/zoom.svg" }
-                        Controls.ToolTip.text: i18n("Reset Spacing")
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onClicked: {
-                            processor.bgPatternSpacing = 0.0
-                            previewDebounce.restart()
-                        }
-                    }
-                    Controls.Slider {
-                        visible: !processor.blurMode && processor.bgPatternEnabled && patternControls.patternCatIndex !== 1
-                        Layout.fillWidth: true
+                        iconSource: "qrc:/icons/zoom.svg"
+                        resetLabel: i18n("Reset Spacing")
+                        resetValue: 0.0
                         from: 0; to: 20; stepSize: 1
                         value: Math.round(processor.bgPatternSpacing * 10)
-                        Controls.ToolTip.text: i18n("%1% gap", Math.round(processor.bgPatternSpacing * 100))
-                        Controls.ToolTip.visible: hovered
-                        Controls.ToolTip.delay: 400
-                        onMoved: {
+                        displayText: i18n("%1% gap", Math.round(processor.bgPatternSpacing * 100))
+                        onUserMoved: {
                             processor.bgPatternSpacing = value / 10.0
                             previewDebounce.restart()
                         }
                     }
                 }
-            }  // end of rightColumn
-        }  // end of two-column RowLayout
+            }  // end of Refine group
+        }  // end of single column
 
             // ── File list ──
             Controls.Label {
@@ -1648,9 +1233,16 @@ Kirigami.ApplicationWindow {
                 showCloseButton: true
                 visible: false
             }
-
-            Item { Layout.fillHeight: true }
         }
+    }
+
+    // Open dialog — feeds the same pipeline as drag-and-drop.
+    FileDialog {
+        id: openDialog
+        title: i18n("Open image")
+        nameFilters: [i18n("Images (*.png *.jpg *.jpeg *.webp *.bmp)")]
+        fileMode: FileDialog.OpenFiles
+        onAccepted: addFiles(selectedFiles)
     }
 
     // Color dialog
@@ -1722,7 +1314,7 @@ Kirigami.ApplicationWindow {
                     enabled: presetList.currentIndex >= 0
                     onClicked: {
                         if (presetList.currentIndex >= 0)
-                            processor.deleteParamPreset(presetList.model[presetList.currentIndex])
+                            presetDeleteConfirm.open()
                     }
                 }
             }
@@ -1748,6 +1340,19 @@ Kirigami.ApplicationWindow {
         }
     }
 
+    // Destructive confirm: deleting a preset is irreversible (QSettings key).
+    Kirigami.PromptDialog {
+        id: presetDeleteConfirm
+        title: i18n("Delete preset")
+        subtitle: presetList.currentIndex >= 0
+                  ? i18n("Delete preset %1? This cannot be undone.",
+                         presetList.model[presetList.currentIndex])
+                  : ""
+        standardButtons: Kirigami.Dialog.Ok | Kirigami.Dialog.Cancel
+        onAccepted: if (presetList.currentIndex >= 0)
+                        processor.deleteParamPreset(presetList.model[presetList.currentIndex])
+    }
+
     // Processor
     WallpaperProcessor {
         id: processor
@@ -1771,7 +1376,10 @@ Kirigami.ApplicationWindow {
                 crossfadePreview("file://" + processor.outputPath);
             }
             statusMessage.type = Kirigami.MessageType.Positive;
-            statusMessage.text = i18n("Done");
+            // Name the output — silent overwrites must at least be visible.
+            statusMessage.text = processor.outputPath.length > 0
+                                 ? i18n("Saved %1", processor.outputPath)
+                                 : i18n("Done");
             statusMessage.visible = true;
             statusMessageTimer.restart();
         }
@@ -1784,24 +1392,69 @@ Kirigami.ApplicationWindow {
         onTriggered: statusMessage.visible = false
     }
 
-    function refreshPreviews() {
-        var list = dropArea.fileList;
-        if (list.length === 0) return;
-        previewContainer._pendingRenders = list.length;
-        var cacheBust = "?t=" + Date.now();
+    // Shared input path: drop events and the Open dialog both land here.
+    // Commits the pre-tweak baseline so the first undo returns here.
+    function addFiles(urls) {
+        processor.commitUndo();
         var entries = [];
-        for (var i = 0; i < list.length; ++i) {
-            if (list[i].path) {
-                var url = processor.generatePreview(list[i].path);
-                if (url.length > 0)
-                    url += cacheBust;
-                entries.push({path: list[i].path, previewUrl: url});
+        var paths = [];
+        for (var i = 0; i < urls.length; ++i) {
+            var urlStr = urls[i].toString();
+            if (urlStr.startsWith("file://"))
+                urlStr = decodeURIComponent(urlStr.substring(7));
+            if (urlStr.length > 0) {
+                paths.push(urlStr);
+                var pv = processor.generatePreview(urlStr);
+                entries.push({path: urlStr, previewUrl: pv});
             }
         }
         dropArea.fileList = entries;
+        dropArea.filePaths = paths;
+        dropArea.fileCount = paths.length;
+        if (paths.length > 0)
+            previewContainer._pendingRenders = paths.length;
         previewList.model = dropArea.fileList;
-        if (dropArea.fileList.length > 0)
-            crossfadePreview(dropArea.fileList[0].previewUrl);
+        if (paths.length > 0)
+            previewA.source = dropArea.fileList[0].previewUrl;
+    }
+
+    function refreshPreviews() {
+        var list = dropArea.fileList;
+        if (list.length === 0) return;
+        processor.commitUndo();
+        previewContainer._pendingRenders = list.length;
+        // Live pane: only the displayed (first) image renders on the fast path —
+        // strip thumbnails for files 2..N follow on a lower-priority pass, so a
+        // tweak never schedules N-1 extra renders before the visible one lands.
+        var cacheBust = "?t=" + Date.now();
+        var firstUrl = processor.generatePreview(list[0].path);
+        if (firstUrl.length > 0)
+            crossfadePreview(firstUrl + cacheBust);
+        if (list.length > 1)
+            stripRefreshTimer.restart();
+    }
+
+    // Lower-priority pass: refreshes the file-strip thumbnails after the live
+    // pane has landed its render. Never touches the visible preview.
+    Timer {
+        id: stripRefreshTimer
+        interval: 400
+        onTriggered: {
+            var list = dropArea.fileList;
+            if (list.length < 2) return;
+            var cacheBust = "?t=" + Date.now();
+            var entries = [{path: list[0].path, previewUrl: previewA.source.toString()}];
+            for (var i = 1; i < list.length; ++i) {
+                if (list[i].path) {
+                    var url = processor.generatePreview(list[i].path);
+                    if (url.length > 0)
+                        url += cacheBust;
+                    entries.push({path: list[i].path, previewUrl: url});
+                }
+            }
+            dropArea.fileList = entries;
+            previewList.model = dropArea.fileList;
+        }
     }
 
     // Live preview update on tweak changes (debounced)
@@ -1813,6 +1466,8 @@ Kirigami.ApplicationWindow {
     }
 
     function crossfadePreview(newUrl) {
+        // Record the processed target so press-and-hold compare can restore it.
+        previewContainer.lastProcessedUrl = newUrl
         if (!previewA.source.toString() || previewA.source.toString() === "") {
             previewA.source = newUrl;
             previewA.opacity = 1.0;

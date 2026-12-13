@@ -66,6 +66,12 @@ int main(int argc, char **argv)
     buffer.open(QIODevice::WriteOnly);
     a.save(&buffer, "PNG");
     QString hash = sha256Hex(ba);
+    // Stored factory-baseline anchor (2026-12-14, post UI overhaul).
+    // A render-affecting change that moves this hash is a DELIBERATE
+    // decision: update the constant consciously, never silently.
+    static const char *kExpectedSha256 = "24603b516abdd756d16f84a722824bf661a34505a43ad55eeb9bc3f1fdf08d3b";
+    CHECK(hash == QLatin1String(kExpectedSha256),
+          "baseline: matches stored factory anchor (deliberate-change gate)");
     std::printf("BASELINE_SHA256 %s\n", qPrintable(hash));
 
     const char *outPath = std::getenv("WALLTZ_BASELINE_OUT");

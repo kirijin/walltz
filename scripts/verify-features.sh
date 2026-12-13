@@ -11,9 +11,19 @@ fail() { msg="  [FAIL] $1"; FAIL=$((FAIL+1)); echo "$msg"; }
 
 echo "=== walltz feature verification ==="
 
+# ── Environment guard: this script enters the dev container itself ──
+if ! command -v distrobox >/dev/null 2>&1; then
+    fail "distrobox not found — run this script on the HOST, not inside a container"
+    exit 2
+fi
+if [ ! -d "${ROOT}/build" ]; then
+    fail "no build/ directory — configure first (distrobox enter dev -- cmake -B build)"
+    exit 2
+fi
+
 # ── Build (run via distrobox) ──
 echo "--- Build ---"
-BUILD_OUTPUT=$(distrobox enter walltz-dev -- bash -c "cd '${ROOT}/build' && make -j\$(nproc) 2>&1") || true
+BUILD_OUTPUT=$(distrobox enter dev -- bash -c "cd '${ROOT}/build' && make -j\$(nproc) 2>&1") || true
 if echo "$BUILD_OUTPUT" | grep -q "Built target walltz"; then
     ok "Build succeeds"
 else
@@ -25,8 +35,9 @@ fi
 echo "--- 1. ThemedIcon ---"
 grep -q 'MultiEffect {' "${ROOT}/src/ThemedIcon.qml" && ok "MultiEffect standalone block" \
   || fail "No standalone MultiEffect"
-grep -q 'visible: false' "${ROOT}/src/ThemedIcon.qml" && ok "Source Image hidden (visible: false)" \
-  || fail "Source Image not hidden"
+grep -q 'opacity: 0.0' "${ROOT}/src/ThemedIcon.qml" \
+  && ok "Source Image hidden via opacity 0.0 (MultiEffect texture-safe)" \
+  || fail "Source Image not hidden (expected opacity: 0.0 — visible:false breaks MultiEffect texture)"
 grep -q 'colorization: 1.0' "${ROOT}/src/ThemedIcon.qml" && ok "colorization: 1.0 (double)" \
   || fail "colorization not 1.0"
 grep -q 'anchors.centerIn: parent' "${ROOT}/src/ThemedIcon.qml" && ok "Icon centered, not fill" \
@@ -84,14 +95,14 @@ grep -q 'boxBlurV' "${ROOT}/src/WallpaperProcessor.cpp" && ok "boxBlurV (paralle
   || fail "boxBlurV missing"
 grep -q 'sigmaToBoxes' "${ROOT}/src/WallpaperProcessor.cpp" && ok "sigmaToBoxes (3-pass Gaussian)" \
   || fail "sigmaToBoxes missing"
-grep -q 'QtConcurrent::blockingMap' "${ROOT}/src/WallpaperProcessor.cpp" \
-  && ok "QtConcurrent parallel blur" || fail "QtConcurrent missing"
+grep -q 'QtConcurrent::run' "${ROOT}/src/WallpaperProcessor.cpp" \
+  && ok "QtConcurrent non-blocking render pool" || fail "QtConcurrent::run missing"
 
 # ── 7. Chromatic Aberration ──
 echo "--- 7. Chromatic aberration ---"
 grep -q 'caStrength' "${ROOT}/src/WallpaperProcessor.h" && ok "caStrength Q_PROPERTY" \
   || fail "caStrength not in header"
-grep -q 'maxShift = m_caStrength' "${ROOT}/src/WallpaperProcessor.cpp" && ok "CA maxShift computed" \
+grep -q 'maxShift = rs.caStrength' "${ROOT}/src/WallpaperProcessor.cpp" && ok "CA maxShift computed (output-scaled)" \
   || fail "CA maxShift missing"
 
 # ── 8. Vignette + Grain ──
@@ -109,8 +120,9 @@ grep -q 'SoftLight' "${ROOT}/src/WallpaperProcessor.cpp" && ok "Grain uses SoftL
 echo "--- 9. Background rotation ---"
 grep -q 'bgBlurAngle' "${ROOT}/src/WallpaperProcessor.h" && ok "bgBlurAngle Q_PROPERTY" \
   || fail "bgBlurAngle not in header"
-grep -q 'onBgBlurAngleChanged' "${ROOT}/src/Main.qml" && ok "bgBlurAngle wired in QML" \
-  || fail "bgBlurAngle callback missing"
+grep -q 'function onRenderParamsChanged' "${ROOT}/src/Main.qml" \
+  && ok "bgBlurAngle wired via aggregate renderParamsChanged (Q2)" \
+  || fail "aggregate renderParamsChanged handler missing"
 
 # ── 10. Mood palettes (V1 + V2) ──
 echo "--- 10. Mood palettes ---"
@@ -138,8 +150,8 @@ grep -q 'FRAME_RADIUS' "${ROOT}/src/WallpaperProcessor.cpp" && ok "FRAME_RADIUS 
   || fail "FRAME_RADIUS missing"
 grep -q 'Antialiasing' "${ROOT}/src/WallpaperProcessor.cpp" && ok "Antialiasing for smooth corners" \
   || fail "Antialiasing missing"
-grep -q 'std::min(W, H) / 500.0' "${ROOT}/src/WallpaperProcessor.cpp" && ok "Frame width proportional to output" \
-  || fail "Frame width not proportional"
+grep -q 'rs.photoFrameWidth / 100.0' "${ROOT}/src/WallpaperProcessor.cpp" && ok "Frame width percent-of-min-dim (bounded)" \
+  || fail "Frame width scaling not found"
 
 # ── 13. Aspect mode ratios (single source of truth) ──
 echo "--- 13. Aspect ratios ---"
@@ -208,6 +220,41 @@ echo "--- 21. Packaging ---"
   || fail "LICENSE file missing"
 [ -x "${ROOT}/scripts/build-appimage.sh" ] && ok "AppImage script executable" \
   || fail "AppImage script not executable"
+
+# ── 22. Design law (DESIGN.md invariants — land with their redesign step) ──
+echo "--- 22. Design law ---"
+# Enforced now:
+grep -rq 'Controls.Slider' "${ROOT}/src/Main.qml" \
+  && fail "Raw slider outside SliderRow (DESIGN.md: values/reset live in SliderRow)" \
+  || ok "No raw sliders outside SliderRow"
+DISPLAY_COUNT=$(grep -c 'displayText:' "${ROOT}/src/Main.qml" || true)
+[ "$DISPLAY_COUNT" -ge 13 ] && ok "SliderRow value labels present ($DISPLAY_COUNT)" \
+  || fail "SliderRow persistent value labels missing ($DISPLAY_COUNT/13)"
+grep -qP '[\x{1F300}-\x{1FAFF}\x{2600}-\x{27BF}]' "${ROOT}/src/Main.qml" \
+  && fail "Emoji in UI strings (unslop tell #3)" \
+  || ok "No emoji in UI strings"
+grep -q 'SliderRow.qml' "${ROOT}/src/CMakeLists.txt" && grep -q 'PatternTile.qml' "${ROOT}/src/CMakeLists.txt" \
+  && ok "Design components registered" \
+  || fail "SliderRow/PatternTile missing from CMakeLists"
+SPACER_COUNT=$(grep -c 'Item { Layout.fillWidth: true }' "${ROOT}/src/Main.qml" || true)
+[ "$SPACER_COUNT" -eq 0 ] && ok "No centering spacer rows (single alignment axis)" \
+  || fail "Centering spacer rows still present ($SPACER_COUNT) — DESIGN.md alignment law"
+# Pending (land together with the redesign step that satisfies them):
+#   font.bold only on section headers (one "+" button left)  — typography pass
+#   conditional sections carry transitions                   — motion pass
+#   fold state persisted across sessions                     — persistence pass
+
+# --- 23. QML engine smoke (runtime load check) ---
+echo "--- 23. QML engine smoke ---"
+# The QML compiler misses attached-property errors and ctest never runs
+# the engine. Load the real Main.qml offscreen and grep the failure line.
+SMOKE_OUT=$(distrobox enter dev -- bash -c "cd '${ROOT}/build' && QT_QPA_PLATFORM=offscreen timeout 4 ./bin/walltz 2>&1") || true
+if echo "$SMOKE_OUT" | grep -q "failed to load component"; then
+    echo "$SMOKE_OUT" | head -5
+    fail "QML engine failed to load Main.qml (see above)"
+else
+    ok "QML engine loads Main.qml (offscreen smoke)"
+fi
 
 echo
 echo "Result: $PASS passed, $FAIL failed"

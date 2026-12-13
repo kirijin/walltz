@@ -66,26 +66,23 @@ ColumnLayout {
     }
 
     // ── Content with collapse animation ──
+    // Height is a BINDING on the live content height, animated by Behavior —
+    // so dynamic content (mode switches, dropped files, conditional rows)
+    // re-expands the section automatically. The former captured-_animH
+    // design froze the height at first layout and clipped anything that
+    // appeared later.
     Item {
         id: contentWrapper
         Layout.fillWidth: true
         clip: true
 
-        // _animH is the animated height — separate from implicitHeight so we
-        // capture the settled content height *after* layout, then animate to a
-        // fixed target. Binding directly to implicitHeight causes the animation
-        // target to move as content lays out mid-animation → bounce.
-        property real _animH: 0
+        implicitHeight: contentColumn.implicitHeight
+            + (contentColumn.implicitHeight > 0 ? Kirigami.Units.smallSpacing : 0)
+        height: root.expanded ? contentWrapper.implicitHeight : 0
+        visible: height > 1
 
-        implicitHeight: contentColumn.implicitHeight + (contentColumn.implicitHeight > 0 ? Kirigami.Units.smallSpacing : 0)
-        height: _animH
-        visible: root.expanded || _animH > 0
-
-        Behavior on _animH {
-            NumberAnimation {
-                duration: 150
-                easing.type: Easing.OutQuad
-            }
+        Behavior on height {
+            NumberAnimation { duration: 150; easing.type: Easing.OutQuad }
         }
 
         ColumnLayout {
@@ -93,30 +90,6 @@ ColumnLayout {
             anchors.left: parent.left
             anchors.right: parent.right
             spacing: Kirigami.Units.smallSpacing
-        }
-
-        Component.onCompleted: {
-            if (root.expanded)
-                _animH = contentColumn.implicitHeight
-                    + (contentColumn.implicitHeight > 0 ? Kirigami.Units.smallSpacing : 0)
-        }
-
-        Connections {
-            target: root
-            function onExpandedChanged() {
-                if (root.expanded) {
-                    // Defer one cycle so content layout settles, then
-                    // animate to the captured height — no moving target.
-                    Qt.callLater(function() {
-                        var h = contentColumn.implicitHeight
-                            + (contentColumn.implicitHeight > 0 ? Kirigami.Units.smallSpacing : 0)
-                        if (h > 0)
-                            contentWrapper._animH = h
-                    })
-                } else {
-                    contentWrapper._animH = 0
-                }
-            }
         }
     }
 }

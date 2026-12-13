@@ -27,7 +27,7 @@ int main(int argc, char **argv)
     p.setVignetteStrength(0.7);
     p.setPhotoFrame(true);
     p.setPhotoFrameWidth(9);
-    p.rememberState();
+    p.commitUndo();
     p.setBlurMode(false);
     p.setBlurRadius(5);
     p.setSaturationFactor(0.5);
@@ -36,7 +36,8 @@ int main(int argc, char **argv)
     p.setPhotoFrame(false);
     p.setPhotoFrameWidth(0);
     CHECK(p.blurRadius() == 5, "mutated blurRadius differs");
-    p.restoreState();
+    p.commitUndo();
+    p.undo();
     CHECK(p.blurMode() == true, "F6 restore: blurMode");
     CHECK(p.blurRadius() == 42, "F6 restore: blurRadius == 42");
     CHECK(qFuzzyCompare(p.saturationFactor(), 2.1), "F6 restore: saturation == 2.1");
@@ -47,11 +48,12 @@ int main(int argc, char **argv)
     p.setColorGamma(1.3);
     p.setColorWarmth(-0.4);
     p.setColorBlackLift(0.25);
-    p.rememberState();
+    p.commitUndo();
     p.setColorGamma(1.0);
     p.setColorWarmth(0.0);
     p.setColorBlackLift(0.0);
-    p.restoreState();
+    p.commitUndo();
+    p.undo();
     CHECK(qFuzzyCompare(p.colorGamma(), 1.3), "F6 restore: colorGamma == 1.3");
     CHECK(qFuzzyCompare(p.colorWarmth(), -0.4), "F6 restore: colorWarmth == -0.4");
     CHECK(qFuzzyCompare(p.colorBlackLift(), 0.25), "F6 restore: colorBlackLift == 0.25");
@@ -97,12 +99,13 @@ int main(int argc, char **argv)
     p.setBgPatternGridAmplitude(0.4);
     p.setBgPatternMixEnabled(true);
     p.setBgPatternMixMotifs(QVariantList() << 100 << 105);
-    p.rememberState();
+    p.commitUndo();
     p.setBgPatternEnabled(false);
     p.setBgPatternType(0);
     p.setBgPatternScale(1.0);
     p.setBgPatternMixEnabled(false);
-    p.restoreState();
+    p.commitUndo();
+    p.undo();
     CHECK(p.bgPatternEnabled() == true, "B3 undo: pattern enabled restored");
     CHECK(p.bgPatternType() == 123, "B3 undo: pattern type restored");
     CHECK(p.bgPatternColor() == QColor(10, 20, 30), "B3 undo: pattern color restored");
@@ -130,13 +133,19 @@ int main(int argc, char **argv)
     CHECK(p.textureKind() == 0, "look: polaroid uses the built-in matte frame (no texture)");
     CHECK(p.blurPresetIndex() == static_cast<int>(BlurPresetId::Polaroid), "look: preset index tracked");
     // F6 undo keeps the look state.
-    p.rememberState();
+    p.commitUndo();
     p.setBlurPresetIndex(static_cast<int>(BlurPresetId::Default));   // locked -> factory reset
     CHECK(p.photoGrade() == false, "look: default clears photo grade");
     CHECK(p.textureKind() == 0, "look: default clears texture");
     CHECK(p.photoFrame() == false, "look: default clears frame");
     CHECK(qFuzzyCompare(p.colorGamma(), 1.0), "look: default clears grade");
-    p.restoreState();
+    p.commitUndo();
+    CHECK(p.canRedo() == false, "undo/redo: redo cleared by new commit");
+    p.undo();
+    CHECK(p.canRedo() == true, "undo/redo: redo available after undo");
+    p.redo();
+    CHECK(p.photoGrade() == false, "undo/redo: redo restored factory state");
+    p.undo();   // back to the polaroid look for the final checks
     CHECK(p.photoGrade(), "F6 undo: look photo grade restored");
     CHECK(p.photoFrame(), "F6 undo: look frame restored");
     CHECK(qFuzzyCompare(p.colorGamma(), 0.94), "F6 undo: look grade restored");
